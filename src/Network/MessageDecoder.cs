@@ -56,7 +56,13 @@ public abstract class MessageDecoder : SocketChannelHandler
         }
     }
 
-    public void OnEvent(SocketChannel channel, SocketEventCode eventCode, string content = "")
+    protected void ResetCumulation()
+    {
+        _cumulation?.Release();
+        _cumulation = null;
+    }
+
+    public virtual void OnEvent(SocketChannel channel, SocketEventCode eventCode, string content = "")
     {
         // Ignore
     }

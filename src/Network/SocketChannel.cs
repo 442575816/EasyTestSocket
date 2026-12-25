@@ -90,6 +90,61 @@ public class SocketChannel
         }, this, false);
     }
 
+    public async Task<SocketEventCode> ConnectAsync()
+    {
+        if (Interlocked.CompareExchange(ref _connectFlag, 1, 0) != 0)
+        {
+            throw new Exception("socket is connected already.");
+        }
+
+        if (!IPAddress.TryParse(_host, out var address))
+        {
+            var addressList = await Dns.GetHostAddressesAsync(_host);
+            if (addressList.Length > 0)
+            {
+                address = addressList[0];
+                if (addressList.Length > 1)
+                {
+                    address = addressList[1];
+                }
+            }
+        }
+
+        RemoteEndPoint = new IPEndPoint(address!, _port);
+        var socket = new Socket(address!.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        socket.SendTimeout = _socketOption.SendTimeout;
+        socket.ReceiveTimeout = _socketOption.ReadTimeout;
+        socket.NoDelay = _socketOption.NoDelay;
+        if (_socketOption.SocketSendBufferSize > 0)
+        {
+            socket.SendBufferSize = _socketOption.SocketSendBufferSize;
+        }
+        if (_socketOption.SocketReceiveBufferSize > 0)
+        {
+            socket.ReceiveBufferSize = _socketOption.SocketReceiveBufferSize;
+        }
+
+        try
+        {
+            await socket.ConnectAsync(address, _port).WaitAsync(TimeSpan.FromMilliseconds(_socketOption.ConnectTimeout));
+            Socket = socket;
+            IsConnected = Socket.Connected;
+            _receiver = new SocketReceiver(_awaiterScheduler);
+            _ = StartAsync();
+            return SocketEventCode.ConnectSucc;
+        }
+        catch (TimeoutException)
+        {
+            Close(socket);
+            return SocketEventCode.ConnectTimeout;
+        }
+        catch
+        {
+            Close(socket);
+            throw;
+        }
+    }
+
     public SocketEventCode ConnectSync()
     {
         if (Interlocked.CompareExchange(ref _connectFlag, 1, 0) == 0)
@@ -112,8 +167,14 @@ public class SocketChannel
             socket.SendTimeout = _socketOption.SendTimeout;
             socket.ReceiveTimeout = _socketOption.ReadTimeout;
             socket.NoDelay = _socketOption.NoDelay;
-            socket.SendBufferSize = _socketOption.BuffSize;
-            socket.ReceiveBufferSize = _socketOption.BuffSize;
+            if (_socketOption.SocketSendBufferSize > 0)
+            {
+                socket.SendBufferSize = _socketOption.SocketSendBufferSize;
+            }
+            if (_socketOption.SocketReceiveBufferSize > 0)
+            {
+                socket.ReceiveBufferSize = _socketOption.SocketReceiveBufferSize;
+            }
             // socket.LingerState = new LingerOption(true, 10);
             // socket.Blocking = false;
 
@@ -206,9 +267,19 @@ public class SocketChannel
                 var buffer = _byteBufPool.Allocate();
                 buffer.EnsureCapacity(_minAllocBufferSize);
                 var memory = buffer.Data.AsMemory(buffer.WriterIndex, _minAllocBufferSize);
-                var receiveResult = await _receiver!.ReceiveAsync(Socket!, memory);
+                SocketOperationResult receiveResult;
+                try
+                {
+                    receiveResult = await _receiver!.ReceiveAsync(Socket!, memory);
+                }
+                catch
+                {
+                    buffer.Release();
+                    throw;
+                }
                 if (!IsNormalCompletion(receiveResult))
                 {
+                    buffer.Release();
                     break;
                 }
 
@@ -315,21 +386,27 @@ public class SocketChannel
 
             var sender = _senderPool.Rent();
             SocketOperationResult transferResult;
-            var bufList = buf.WrappedByteBufList;
-            if (bufList == null)
+            try
             {
-                transferResult = await sender.SendAsync(Socket!, buf.Data.AsMemory(buf.ReaderIndex, buf.ReadableBytes));
-            }
-            else
-            {
-                var list = new List<ArraySegment<byte>>(bufList.Count + 1) { new(buf.Data, buf.ReaderIndex, buf.ReadableBytes) };
-                foreach (var _buff in bufList)
+                var bufList = buf.WrappedByteBufList;
+                if (bufList == null)
                 {
-                    list.Add(new ArraySegment<byte>(_buff.Data, _buff.ReaderIndex, _buff.ReadableBytes));
+                    transferResult = await sender.SendAsync(Socket!, buf.Data.AsMemory(buf.ReaderIndex, buf.ReadableBytes));
                 }
-                transferResult = await sender.SendAsync(Socket!, list);
+                else
+                {
+                    var list = new List<ArraySegment<byte>>(bufList.Count + 1) { new(buf.Data, buf.ReaderIndex, buf.ReadableBytes) };
+                    foreach (var _buff in bufList)
+                    {
+                        list.Add(new ArraySegment<byte>(_buff.Data, _buff.ReaderIndex, _buff.ReadableBytes));
+                    }
+                    transferResult = await sender.SendAsync(Socket!, list);
+                }
             }
-            _senderPool.Return(sender);
+            finally
+            {
+                _senderPool.Return(sender);
+            }
 
             if (transferResult.HasError)
             {
